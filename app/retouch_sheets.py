@@ -3,7 +3,7 @@ import io
 import math
 import os
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import quote
 
@@ -15,8 +15,11 @@ LIMIT = 12000
 SHEET_FORMATS = ("jpg", "tif")
 DEFAULT_SHEET_FORMAT = "jpg"
 NECK_MARGIN = 0.85
+TOP_MARGIN = 0.20
+CROP_MODES = ("faces", "group")
 DETECTOR_THRESHOLD = 0.45
 DETECTION_TILE = 1400
+MIN_FACE_SIZE = 35
 GAP = 16
 EXTENSIONS = {".psd", ".tif", ".tiff", ".jpg", ".jpeg"}
 SRGB = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB"))
@@ -108,6 +111,28 @@ def intersection(a, b):
     return max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
 
 
+def merge_overlapping(rectangles, check_cancel):
+    """Merge enclosing rectangles to a fixed point; edge contact is not overlap."""
+    merged = []
+    for rect in rectangles:
+        check_cancel()
+        rect = tuple(rect)
+        index = 0
+        while index < len(merged):
+            check_cancel()
+            other = merged[index]
+            if intersection(rect, other) > 0:
+                rect = (min(rect[0], other[0]), min(rect[1], other[1]),
+                        max(rect[2], other[2]), max(rect[3], other[3]))
+                merged.pop(index)
+                # The enlarged rectangle can now overlap an earlier one.
+                index = 0
+            else:
+                index += 1
+        merged.append(rect)
+    return sorted(merged, key=lambda rect: (rect[1], rect[0], rect[3], rect[2]))
+
+
 def duplicate(a, b):
     common = intersection(a, b)
     area_a = (a[2] - a[0]) * (a[3] - a[1])
@@ -147,17 +172,25 @@ def detect_faces(image, detector, tile, check_cancel):
     return sorted(faces, key=lambda rect: (rect[1], rect[0]))
 
 
-def face_and_neck(box, image_size, neck):
+def filter_small_faces(boxes, min_size):
+    if len(boxes) < 2 or not min_size:
+        return boxes
+    areas = [(x2 - x1) * (y2 - y1) for x1, y1, x2, y2 in boxes]
+    minimum = max(areas) * (min_size / 100) ** 2
+    return [box for box, area in zip(boxes, areas) if area >= minimum]
+
+
+def face_and_neck(box, image_size, neck, top=TOP_MARGIN):
     x1, y1, x2, y2 = box
     width, height = x2 - x1, y2 - y1
     side = max(width * 0.32, height * 0.14)
     return (
-        max(0, math.floor(x1 - side)), max(0, math.floor(y1 - height * 0.20)),
+        max(0, math.floor(x1 - side)), max(0, math.floor(y1 - height * top)),
         min(image_size[0], math.ceil(x2 + side)), min(image_size[1], math.ceil(y2 + height * neck)),
     )
 
 
-def pack(patches, max_width, max_height, check_cancel):
+def _pack_shelves(patches, max_width, max_height, check_cancel):
     sheets = []
     for patch in sorted(patches, key=lambda patch: patch.size[::-1], reverse=True):
         check_cancel()
@@ -178,12 +211,135 @@ def pack(patches, max_width, max_height, check_cancel):
     return sheets
 
 
+def _pack_rectangles(patches, width, height, order, limit, check_cancel):
+    """MaxRects without rotation; virtual trailing gap permits edge placement."""
+    pages = []
+    spaces = []
+    if order == "area":
+        key = lambda p: (p.size[0] * p.size[1], max(p.size), p.size[1])
+    else:
+        key = lambda p: (max(p.size), min(p.size), p.size[1])
+    for original in sorted(patches, key=key, reverse=True):
+        check_cancel()
+        patch = replace(original)
+        w, h = patch.size
+        w, h = w + GAP, h + GAP
+        best = None
+        for page_index, free in enumerate(spaces):
+            for x, y, fw, fh in free:
+                if w <= fw and h <= fh:
+                    score = (min(fw - w, fh - h), max(fw - w, fh - h),
+                             page_index, y, x)
+                    if best is None or score < best[0]:
+                        best = (score, page_index, x, y)
+        if best is None:
+            if len(pages) >= limit:
+                return None
+            page_index, x, y = len(pages), 0, 0
+            pages.append(Sheet())
+            spaces.append([(0, 0, width + GAP, height + GAP)])
+        else:
+            _, page_index, x, y = best
+        patch.x, patch.y = x, y
+        page = pages[page_index]
+        page.patches.append(patch)
+        page.width = max(page.width, x + w - GAP)
+        page.height = max(page.height, y + h - GAP)
+        split = []
+        for fx, fy, fw, fh in spaces[page_index]:
+            check_cancel()
+            if x >= fx + fw or x + w <= fx or y >= fy + fh or y + h <= fy:
+                split.append((fx, fy, fw, fh))
+                continue
+            if x > fx:
+                split.append((fx, fy, x - fx, fh))
+            if x + w < fx + fw:
+                split.append((x + w, fy, fx + fw - x - w, fh))
+            if y > fy:
+                split.append((fx, fy, fw, y - fy))
+            if y + h < fy + fh:
+                split.append((fx, y + h, fw, fy + fh - y - h))
+        # Free rectangles may overlap; discard only contained/duplicate ones.
+        unique = list(dict.fromkeys(split))
+        free = []
+        for i, (fx, fy, fw, fh) in enumerate(unique):
+            check_cancel()
+            if not any(i != j and ox <= fx and oy <= fy and
+                       ox + ow >= fx + fw and oy + oh >= fy + fh
+                       for j, (ox, oy, ow, oh) in enumerate(unique)):
+                free.append((fx, fy, fw, fh))
+        spaces[page_index] = free
+    return pages
+
+
+def _packing_score(sheets):
+    areas = [sheet.width * sheet.height for sheet in sheets]
+    densities = [sum(p.size[0] * p.size[1] for p in s.patches) / area
+                 for s, area in zip(sheets, areas)]
+    return len(sheets), sum(areas), -min(densities, default=1)
+
+
+def pack(patches, max_width, max_height, check_cancel, progress=None):
+    """Keep the baseline, search tighter layouts, minimize count then total area."""
+    if not patches:
+        return []
+    if any(p.size[0] > max_width or p.size[1] > max_height for p in patches):
+        raise ValueError("Фрагмент превышает максимальный размер листа.")
+    best = _pack_shelves([replace(p) for p in patches], max_width, max_height, check_cancel)
+    best_score = _packing_score(best)
+    min_width = max(p.size[0] for p in patches)
+    min_height = max(p.size[1] for p in patches)
+    pixel_area = sum(p.size[0] * p.size[1] for p in patches)
+    bounds = [(max_width, max_height)]
+    for factor in (.95, .9, .8, .7, .6, .5, .4, .3, .2):
+        w = max(min_width, round(max_width * factor))
+        h = max(min_height, round(max_height * factor))
+        bounds.extend(((w, max_height), (max_width, h), (w, h)))
+    bounds = list(dict.fromkeys(bounds))
+    best_bound = (max_width, max_height)
+    tried = set()
+
+    def try_bounds(candidates):
+        nonlocal best, best_score, best_bound
+        for width, height in candidates:
+            check_cancel()
+            if (width, height) in tried:
+                continue
+            tried.add((width, height))
+            if width * height * len(best) < pixel_area:
+                continue
+            if progress:
+                progress(0, 0, f"Уплотнение листов · вариант {len(tried)}")
+            # Shelf layouts can outperform MaxRects for similarly sized portraits.
+            candidate = _pack_shelves([replace(p) for p in patches], width, height, check_cancel)
+            score = _packing_score(candidate)
+            if score < best_score:
+                best, best_score, best_bound = candidate, score, (width, height)
+            for order in ("area", "side"):
+                candidate = _pack_rectangles(patches, width, height, order, len(best), check_cancel)
+                if candidate is not None:
+                    score = _packing_score(candidate)
+                    if score < best_score:
+                        best, best_score, best_bound = candidate, score, (width, height)
+
+    try_bounds(bounds)
+    for step in (.05, .02):
+        bw, bh = best_bound
+        try_bounds([(min(max_width, max(min_width, round(bw * (1 + dx)))),
+                     min(max_height, max(min_height, round(bh * (1 + dy)))))
+                    for dx in (-step, 0, step) for dy in (-step, 0, step)])
+    return best
+
+
 @dataclass(frozen=True)
 class RetouchOptions:
     image_format: str = DEFAULT_SHEET_FORMAT
     neck_margin: float = NECK_MARGIN
     max_width: int = LIMIT
     max_height: int = LIMIT
+    top_margin: float = TOP_MARGIN
+    mode: str = "faces"
+    min_face_size: float = MIN_FACE_SIZE
 
 
 @dataclass(frozen=True)
@@ -216,7 +372,7 @@ def _raise_scan_error(error):
 def scan(root, options, spool, detector, progress, check_cancel, log):
     patches = []
     report = ["file\tstatus\tfaces\tdetail"]
-    counts = {status: 0 for status in ("ok", "overlap", "no_faces", "error")}
+    counts = {status: 0 for status in ("ok", "merged", "no_faces", "error")}
     sources = find_sources(root, check_cancel)
     for index, path in enumerate(sources, 1):
         check_cancel()
@@ -229,25 +385,41 @@ def scan(root, options, spool, detector, progress, check_cancel, log):
             detail = " ".join(str(exc).split())
         else:
             boxes = detect_faces(image, detector, DETECTION_TILE, check_cancel)
+            detected = len(boxes)
+            boxes = filter_small_faces(boxes, options.min_face_size)
+            count = len(boxes)
+            if detected > count:
+                detail = f"Мелких лиц исключено: {detected - count}"
+            rectangles = [face_and_neck(box, image.size, options.neck_margin, options.top_margin)
+                          for box in boxes]
+            if options.mode == "group" and rectangles:
+                rectangles = [(min(rect[0] for rect in rectangles),
+                               min(rect[1] for rect in rectangles),
+                               max(rect[2] for rect in rectangles),
+                               max(rect[3] for rect in rectangles))]
+            else:
+                rectangles = merge_overlapping(rectangles, check_cancel)
+            combined = len(rectangles) < len(boxes)
             pending = [
-                Patch(name, image.size, face_and_neck(box, image.size, options.neck_margin),
+                Patch(name, image.size, rect,
                       number, spool / f"{index}_{number}.tif")
-                for number, box in enumerate(boxes, 1)
+                for number, rect in enumerate(rectangles, 1)
             ]
             oversized = next((patch for patch in pending if patch.size[0] > options.max_width or patch.size[1] > options.max_height), None)
             if oversized:
                 width, height = oversized.size
-                detail = (f"Фрагмент {oversized.number}: {width} × {height}, превышен лимит "
-                          f"{options.max_width} × {options.max_height} px")
+                error = (f"Фрагмент {oversized.number}: {width} × {height}, превышен лимит "
+                         f"{options.max_width} × {options.max_height} px")
+                detail = f"{detail}; {error}" if detail else error
             else:
-                overlap = False
-                for i, patch in enumerate(pending):
+                for patch in pending:
                     check_cancel()
                     image.crop(patch.rect).save(patch.file, compression="tiff_adobe_deflate")
-                    overlap |= any(intersection(patch.rect, other.rect) > 0 for other in pending[:i])
                 patches.extend(pending)
-                count = len(pending)
-                status = "overlap" if overlap else "ok" if pending else "no_faces"
+                status = "merged" if combined else "ok" if pending else "no_faces"
+                if combined:
+                    merged = f"Лиц: {count}; фрагментов после объединения: {len(pending)}"
+                    detail = f"{detail}; {merged}" if detail else merged
         if status != "ok":
             log(f"Листы ретуши: {name} — {status} {detail}".rstrip())
         counts[status] += 1
@@ -293,8 +465,14 @@ def validate_sheet_size(width, height):
 
 
 def export_retouch(root, options, detector, progress, check_cancel, log):
+    if options.mode not in CROP_MODES:
+        raise ValueError("Неизвестный режим выделения лиц.")
     if options.image_format not in SHEET_FORMATS:
         raise ValueError("Формат листа должен быть JPG или TIF.")
+    if not 0 <= options.top_margin <= 3:
+        raise ValueError("Отступ сверху должен быть от 0 до 3 высот лица.")
+    if not 0 <= options.min_face_size <= 100:
+        raise ValueError("Минимальный размер лица должен быть от 0 до 100%.")
     validate_sheet_size(options.max_width, options.max_height)
     output = validate_destination(root)
     with tempfile.TemporaryDirectory(prefix=".face-retouch-", dir=root) as temporary:
@@ -305,11 +483,11 @@ def export_retouch(root, options, detector, progress, check_cancel, log):
             root, options, Path(temporary), detector, progress, check_cancel, log
         )
         progress(0, 0, "Раскладка фрагментов…")
-        sheets = pack(patches, options.max_width, options.max_height, check_cancel)
+        sheets = pack(patches, options.max_width, options.max_height, check_cancel, progress)
         write_sheets(sheets, staging, options.image_format, progress, check_cancel)
         (staging / "scan-report.tsv").write_text("\n".join(report) + "\n", encoding="utf-8-sig")
         check_cancel()
         validate_destination(root)
         staging.rename(output)
     return RetouchSummary(output, photo_count, len(patches), len(sheets),
-                          counts["no_faces"], counts["overlap"], counts["error"])
+                          counts["no_faces"], counts["merged"], counts["error"])

@@ -1,8 +1,9 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
+set "RET_ROOT=%~dp0"
 set "RET_DEVICE="
-if exist "%~dp0setup\runtime-device.txt" set /p RET_DEVICE=<"%~dp0setup\runtime-device.txt"
-if not defined RET_DEVICE if exist "%~dp0runtime-device.txt" set /p RET_DEVICE=<"%~dp0runtime-device.txt"
+if exist "%RET_ROOT%setup\runtime-device.txt" set /p RET_DEVICE=<"%RET_ROOT%setup\runtime-device.txt"
+if not defined RET_DEVICE if exist "%RET_ROOT%runtime-device.txt" set /p RET_DEVICE=<"%RET_ROOT%runtime-device.txt"
 if /i "%RET_DEVICE%"=="cpu" goto :launch
 if /i "%RET_DEVICE%"=="gpu" goto :launch
 echo Run install.bat first.
@@ -10,7 +11,7 @@ pause
 exit /b 1
 
 :launch
-set "RET_PYTHON=%~dp0venv-%RET_DEVICE%\Scripts\python.exe"
+set "RET_PYTHON=%RET_ROOT%venv-%RET_DEVICE%\Scripts\python.exe"
 if not exist "%RET_PYTHON%" (
     echo Run install.bat first.
     pause
@@ -25,16 +26,16 @@ shift
 goto :check_args
 
 :gui
-set "RET_PYTHONW=%~dp0venv-%RET_DEVICE%\Scripts\pythonw.exe"
+set "RET_PYTHONW=%RET_ROOT%venv-%RET_DEVICE%\Scripts\pythonw.exe"
 if not exist "%RET_PYTHONW%" (
     echo pythonw.exe is missing. Run install.bat to repair the environment.
     pause
     exit /b 1
 )
-start "" "%RET_PYTHONW%" "%~dp0app\export_faces.py" %*
+start "" "%RET_PYTHONW%" "%RET_ROOT%app\export_faces.py" %*
 exit /b %ERRORLEVEL%
 
 :cli
-"%RET_PYTHON%" "%~dp0app\export_faces.py" %*
+"%RET_PYTHON%" "%RET_ROOT%app\export_faces.py" %*
 set "RET_CODE=%ERRORLEVEL%"
 exit /b %RET_CODE%
