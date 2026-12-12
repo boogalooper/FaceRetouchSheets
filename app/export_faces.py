@@ -1,6 +1,7 @@
 """Collect photos for face retouching, with a GUI or command line."""
 import argparse
 import json
+import multiprocessing
 import os
 import queue
 import sys
@@ -10,7 +11,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from detector import MODEL_NAME, find_default_model, load_detector
+from detector import CUDA, MODEL_NAME, find_default_model, load_detector
 from retouch_sheets import (
     CROP_MODES, DEFAULT_SHEET_FORMAT, LIMIT, MIN_FACE_SIZE, NECK_MARGIN, TOP_MARGIN, SHEET_FORMATS, RetouchOptions,
     export_retouch, validate_destination, validate_sheet_size,
@@ -90,14 +91,19 @@ def run_batch(root, model, image_format, neck, device, progress, check_cancel, l
     progress(0, 0, "Загрузка детектора…")
     detector = load_detector(model, device, log)
     check_cancel()
+    extra_detector = None
+    if CUDA in detector.session.get_providers():
+        extra_detector = lambda: load_detector(model, "gpu", lambda _: None)
     return export_retouch(root, RetouchOptions(image_format, neck, max_width, max_height, top, mode, min_face_size),
-                          detector, progress, check_cancel, log)
+                          detector, progress, check_cancel, log, extra_detector=extra_detector)
 
 
 def describe(result):
+    timing = ("\nВремя: анализ {:.1f} с · раскладка {:.1f} с · запись {:.1f} с".format(*result.timings)
+              if result.timings else "")
     return (f"Фото: {result.photos} · фрагментов: {result.patches} · листов: {result.sheets}\n"
             f"Без лиц: {result.no_faces} · с объединением: {result.overlaps} · ошибок: {result.errors}\n"
-            f"{result.destination}")
+            f"{result.destination}{timing}")
 
 
 class RetouchApp(tk.Tk):
@@ -307,6 +313,8 @@ class RetouchApp(tk.Tk):
                 elif kind == "log":
                     if data.startswith(("Детектор SCRFD:", "CUDA недоступна")):
                         self.provider.set(data)
+                    elif data.startswith(("Анализ:", "Раскладка:", "Второй GPU-детектор", "Параллельная раскладка")):
+                        print(data, flush=True)
                 else:
                     self.worker = None
                     if self.closing:
@@ -320,6 +328,7 @@ class RetouchApp(tk.Tk):
                     if kind == "done":
                         self.result = data.destination
                         self.status.set(describe(data))
+                        print(describe(data), flush=True)
                         self.result_button.state(["!disabled"])
                     else:
                         self.status.set(data)
@@ -384,4 +393,5 @@ def main():
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     sys.exit(main())

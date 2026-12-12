@@ -1,7 +1,7 @@
 ﻿#target photoshop
 
 (function () {
-    // Crop, layer duplication and pixel offsets adapted from Group Face Picker.
+    // Rectangular selection and pixel paste adapted from img2img helper.
     function s2t(name) {
         return stringIDToTypeID(name);
     }
@@ -85,31 +85,34 @@
             d.putEnumerated(s2t("cropAspectRatioModeKey"), s2t("cropAspectRatioModeClass"), s2t("pureAspectRatio"));
             executeAction(s2t("crop"), d, DialogModes.NO);
         };
-        this.duplicateLayerTo = function (documentID) {
-            var r = new ActionReference(), to = new ActionReference(), d = new ActionDescriptor();
-            r.putEnumerated(s2t("layer"), s2t("ordinal"), s2t("targetEnum"));
-            to.putIdentifier(s2t("document"), Number(documentID));
+        this.makeSelection = function (left, top, right, bottom) {
+            var r = new ActionReference(), d = new ActionDescriptor(), b = new ActionDescriptor();
+            r.putProperty(s2t("channel"), s2t("selection"));
             d.putReference(s2t("null"), r);
-            d.putReference(s2t("to"), to);
-            d.putInteger(s2t("version"), 5);
-            var result = executeAction(s2t("duplicate"), d, DialogModes.NO), key = s2t("layerID");
-            if (result && result.hasKey(key)) {
-                try { return result.getInteger(key); }
-                catch (integerIDError) {
-                    var ids = result.getList(key);
-                    if (ids.count == 1) return ids.getInteger(0);
-                }
-            }
-            // Photoshop activates a layer duplicated into the destination document.
-            // Older builds do not return layerID in the action result.
-            return null;
+            b.putUnitDouble(s2t("top"), s2t("pixelsUnit"), top);
+            b.putUnitDouble(s2t("left"), s2t("pixelsUnit"), left);
+            b.putUnitDouble(s2t("bottom"), s2t("pixelsUnit"), bottom);
+            b.putUnitDouble(s2t("right"), s2t("pixelsUnit"), right);
+            d.putObject(s2t("to"), s2t("rectangle"), b);
+            executeAction(s2t("set"), d, DialogModes.NO);
         };
-        this.selectLayer = function (id) {
+        this.deselect = function () {
             var r = new ActionReference(), d = new ActionDescriptor();
-            r.putIdentifier(s2t("layer"), Number(id));
+            r.putProperty(s2t("channel"), s2t("selection"));
             d.putReference(s2t("null"), r);
-            d.putBoolean(s2t("makeVisible"), false);
-            executeAction(s2t("select"), d, DialogModes.NO);
+            d.putEnumerated(s2t("to"), s2t("ordinal"), s2t("none"));
+            executeAction(s2t("set"), d, DialogModes.NO);
+        };
+        this.copyPixels = function () {
+            var d = new ActionDescriptor();
+            d.putString(s2t("copyHint"), "pixels");
+            executeAction(s2t("copyEvent"), d, DialogModes.NO);
+        };
+        this.pastePixels = function () {
+            var d = new ActionDescriptor();
+            d.putEnumerated(s2t("antiAlias"), s2t("antiAliasType"), s2t("antiAliasNone"));
+            d.putClass(s2t("as"), s2t("pixel"));
+            executeAction(s2t("paste"), d, DialogModes.NO);
         };
         this.layerToFront = function () {
             var r = new ActionReference(), to = new ActionReference(), d = new ActionDescriptor();
@@ -126,29 +129,6 @@
             d.putEnumerated(s2t("saving"), s2t("yesNo"), s2t("no"));
             executeAction(s2t("close"), d, DialogModes.NO);
         };
-    }
-
-    function readLayerBounds() {
-        var key = s2t("bounds"), ref = new ActionReference();
-        ref.putProperty(s2t("property"), key);
-        ref.putEnumerated(s2t("layer"), s2t("ordinal"), s2t("targetEnum"));
-        var bounds = executeActionGet(ref).getObjectValue(key);
-        return {left:bounds.getUnitDoubleValue(s2t("left")),
-                top:bounds.getUnitDoubleValue(s2t("top")),
-                right:bounds.getUnitDoubleValue(s2t("right")),
-                bottom:bounds.getUnitDoubleValue(s2t("bottom"))};
-    }
-
-    function moveLayer(offsetX, offsetY) {
-        if (!isFinite(offsetX) || !isFinite(offsetY)) throw new Error("Недопустимое смещение слоя.");
-        if (offsetX == 0 && offsetY == 0) return;
-        var ref = new ActionReference(), desc = new ActionDescriptor(), offset = new ActionDescriptor();
-        ref.putEnumerated(s2t("layer"), s2t("ordinal"), s2t("targetEnum"));
-        desc.putReference(s2t("null"), ref);
-        offset.putUnitDouble(s2t("horizontal"), s2t("pixelsUnit"), offsetX);
-        offset.putUnitDouble(s2t("vertical"), s2t("pixelsUnit"), offsetY);
-        desc.putObject(s2t("to"), s2t("offset"), offset);
-        executeAction(s2t("move"), desc, DialogModes.NO);
     }
 
     function renameLayer(name) {
@@ -258,10 +238,6 @@
         return am.getProperty("layer", "layerID").getInteger(s2t("layerID"));
     }
 
-    function samePixels(a, b) {
-        return Math.abs(a - b) < 0.001;
-    }
-
     function transfer(sheet, target, targetDoc) {
         var donorID = null;
         try {
@@ -292,33 +268,21 @@
                 if (donorDoc.bitsPerChannel !== targetDoc.bitsPerChannel) {
                     donorDoc.bitsPerChannel = targetDoc.bitsPerChannel;
                 }
-                // Layer via Copy makes a movable pixel layer from the cropped image.
-                executeAction(s2t("copyToLayer"), undefined, DialogModes.NO);
-                am.selectDocument(target.id);
-                var previous = activeLayerID();
-                am.selectDocument(donorID);
-                var layerID = am.duplicateLayerTo(target.id);
+                // Copy the entire cropped rectangle, then paste at the center
+                // of a destination selection of exactly the same pixel size.
+                am.makeSelection(0, 0, row.width, row.height);
+                am.copyPixels();
                 if (i === sheet.rows.length - 1) {
-                    am.selectDocument(donorID);
                     am.close();
                     donorID = null;
                 }
                 am.selectDocument(target.id);
-                if (layerID !== null) am.selectLayer(layerID);
+                var previous = activeLayerID();
+                am.makeSelection(row.left, row.top, row.left + row.width, row.top + row.height);
+                am.pastePixels();
+                am.deselect();
                 if (activeLayerID() === previous) throw new Error("Не удалось определить вставленный слой.");
                 am.layerToFront();
-                var bounds = readLayerBounds();
-                if (!samePixels(bounds.right - bounds.left, row.width) ||
-                        !samePixels(bounds.bottom - bounds.top, row.height)) {
-                    throw new Error("Размер вставленного слоя отличается от размера прямоугольника.");
-                }
-                moveLayer(row.left - bounds.left, row.top - bounds.top);
-                bounds = readLayerBounds();
-                if (!samePixels(bounds.left, row.left) || !samePixels(bounds.top, row.top) ||
-                        !samePixels(bounds.right, row.left + row.width) ||
-                        !samePixels(bounds.bottom, row.top + row.height)) {
-                    throw new Error("Не удалось подтвердить координаты вставленного слоя.");
-                }
                 renameLayer("Ретушь лица " + row.number);
             }
         } finally {
